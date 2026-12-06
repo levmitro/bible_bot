@@ -522,13 +522,15 @@ async def verse_of_the_day(message: Message):
 
 
 # --- ОБРАБОТКА ТЕКСТА: ССЫЛКА НА СТИХ ("Ин 3:16") ИЛИ ПОИСК ПО СЛОВУ ---
+# --- ОБРАБОТКА ТЕКСТА: ССЫЛКА НА СТИХ ("Ин 3:16") ИЛИ ПОИСК ПО СЛОВУ ---
 
 @router.message(F.text)
 async def handle_text_query(message: Message):
     raw_text = (message.text or "").strip()
 
     m = re.match(r"^\s*([1-4]?\s*[А-Яа-яЁё]+)\.?\s+(\d+)\s*[:.,]\s*(\d+)\s*$", raw_text)
-    if m:        raw_book = m.group(1).replace(" ", "").lower()
+    if m:
+        raw_book = m.group(1).replace(" ", "").lower()
         chapter, verse = int(m.group(2)), int(m.group(3))
 
         conn = get_db()
@@ -567,4 +569,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-
