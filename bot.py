@@ -22,16 +22,16 @@ from aiogram.types import (
 )
 
 load_dotenv()
-BOT_TOKEN = os.getenv("BOT_TOKEN")
+BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 DB_PATH = "bible.db"
 
 logging.basicConfig(level=logging.INFO)
 router = Router()
 
-# Храним выбранный пользователем перевод в памяти (synod / nrt)
+# Храним выбранный пользователем перевод (synod / nrt) и последний поисковый запрос
 USER_TRANS: dict[int, str] = {}
+USER_SEARCH: dict[int, str] = {}
 
-# Маппинг ID книг bolls.life (1..66) -> коды книг на bible.by (для толкования Мэтью Генри / Лопухина)
 BIBLE_BY_MAP = {
     1: ("gen", 1), 2: ("ex", 2), 3: ("lev", 3), 4: ("num", 4), 5: ("deut", 5),
     6: ("josh", 6), 7: ("judg", 7), 8: ("ruth", 8), 9: ("1sam", 9), 10: ("2sam", 10),
@@ -40,14 +40,17 @@ BIBLE_BY_MAP = {
     21: ("eccl", 21), 22: ("song", 22), 23: ("isa", 23), 24: ("jer", 24), 25: ("lam", 25),
     26: ("ezek", 26), 27: ("dan", 27), 28: ("hos", 28), 29: ("joel", 29), 30: ("amos", 30),
     31: ("obad", 31), 32: ("jonah", 32), 33: ("mic", 33), 34: ("nah", 34), 35: ("hab", 35),
-    36: ("zeph", 36), 37: ("hag", 37), 38: ("zech", 38), 39: ("mal", 39), 40: ("mt", 40),
-    41: ("mk", 41), 42: ("lk", 42), 43: ("jn", 43), 44: ("acts", 44), 45: ("jas", 59),
-    46: ("1pet", 60), 47: ("2pet", 61), 48: ("1jn", 62), 49: ("2jn", 63), 50: ("3jn", 64),
-    51: ("jude", 65), 52: ("rom", 45), 53: ("1cor", 46), 54: ("2cor", 47), 55: ("gal", 48),
-    56: ("eph", 49), 57: ("phil", 50), 58: ("col", 51), 59: ("1thess", 52), 60: ("2thess", 53),
-    61: ("1tim", 54), 62: ("2tim", 55), 63: ("titus", 56), 64: ("phlm", 57), 65: ("heb", 58),
-    66: ("rev", 66),
+    36: ("zeph", 36), 37: ("hag", 37), 38: ("zech", 38), 39: ("mal", 39), (40, "От Матфея"): ("mt", 40),
 }
+# Восстанавливаем полную карту книг 40..66
+BIBLE_BY_MAP.update({
+    40: ("mt", 40), 41: ("mk", 41), 42: ("lk", 42), 43: ("jn", 43), 44: ("acts", 44),
+    45: ("jas", 59), 46: ("1pet", 60), 47: ("2pet", 61), 48: ("1jn", 62), 49: ("2jn", 63),
+    50: ("3jn", 64), 51: ("jude", 65), 52: ("rom", 45), 53: ("1cor", 46), 54: ("2cor", 47),
+    55: ("gal", 48), 56: ("eph", 49), 57: ("phil", 50), 58: ("col", 51), 59: ("1thess", 52),
+    60: ("2thess", 53), 61: ("1tim", 54), 62: ("2tim", 55), 63: ("titus", 56), 64: ("phlm", 57),
+    65: ("heb", 58), 66: ("rev", 66),
+})
 
 
 def get_db():
@@ -59,8 +62,9 @@ def get_db():
 def main_menu_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="📖 Читать Библию"), KeyboardButton(text="✨ Стих дня")],
-            [KeyboardButton(text="🔖 Мои закладки"), KeyboardButton(text="🔄 Перевод: Синод / НРП")],
+            [KeyboardButton(text="📖 Читать Библию"), KeyboardButton(text="🔍 Поиск по слову")],
+            [KeyboardButton(text="✨ Стих дня"), KeyboardButton(text="🔖 Мои закладки")],
+            [KeyboardButton(text="🔄 Перевод: Синод / НРП")],
         ],
         resize_keyboard=True,
     )
@@ -77,8 +81,9 @@ async def cmd_start(message: Message):
     USER_TRANS.setdefault(message.from_user.id, "synod")
     await message.answer(
         "Добро пожаловать в <b>Библейского помощника</b>!\n\n"
-        "Выберите действие в меню ниже или отправьте ссылку на стих прямо в чат "
-        "(например: <code>Ин 3:16</code> или <code>Пс 22:1</code>).",
+        "• Нажмите <b>📖 Читать Библию</b> для выбора книги и главы\n"
+        "• Напишите ссылку (например: <code>Ин 3:16</code>), чтобы открыть конкретный стих\n"
+        "• Или напишите <b>любое слово / фразу</b> (например: <code>вера</code> или <code>не бойся</code>) для поиска по всей Библии.",
         reply_markup=main_menu_kb(),
     )
 
@@ -91,6 +96,14 @@ async def toggle_translation(message: Message):
     USER_TRANS[uid] = new_tr
     label = "Синодальный перевод (SYNOD)" if new_tr == "synod" else "Новый русский перевод (НРП)"
     await message.answer(f"Основной перевод переключен на: <b>{label}</b>")
+
+
+@router.message(F.text == "🔍 Поиск по слову")
+async def ask_search(message: Message):
+    await message.answer(
+        "Введите слово или фразу для поиска по всей Библии (от 3 символов).\n"
+        "Например: <code>любовь</code> или <code>горчичное зерно</code>"
+    )
 
 
 # --- НАВИГАЦИЯ ПО КНИГАМ, ГЛАВАМ И СТИХАМ ---
@@ -158,7 +171,7 @@ def format_chapter_text(book_name: str, chapter: int, verses: list[sqlite3.Row],
         lines.append(f"<b>{v['verse']}.</b> {html.escape(txt)}")
     full = header + "\n".join(lines)
     if len(full) > 3950:
-        full = full[:3950] + "\n\n<i>...глава обрезана по длине сообщения. Нажмите на номер стиха ниже, чтобы открыть его полностью.</i>"
+        full = full[:3950] + "\n\n<i>...глава обрезана по длине сообщения. Нажмите на номер стиха ниже, чтобы читать подряд.</i>"
     return full
 
 
@@ -178,7 +191,6 @@ async def show_chapter(callback: CallbackQuery):
 
     text = format_chapter_text(book["name"], chapter, verses, trans)
 
-    # Кнопки отдельных стихов (чтобы открыть сравнение переводов, комментарий и закладку)
     v_btns = [
         InlineKeyboardButton(text=f"ст. {v['verse']}", callback_data=f"verse:{book_id}:{chapter}:{v['verse']}")
         for v in verses
@@ -197,7 +209,7 @@ async def show_chapter(callback: CallbackQuery):
     await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
-# --- КАРТОЧКА СТИХА: СРАВНЕНИЕ ПЕРЕВОДОВ + ЗАКЛАДКА + КОММЕНТАРИЙ ---
+# --- КАРТОЧКА СТИХА С ПЕРЕЛИСТЫВАНИЕМ ПОДРЯД ---
 
 def build_verse_card(user_id: int, book_id: int, chapter: int, verse: int) -> tuple[str, InlineKeyboardMarkup]:
     conn = get_db()
@@ -209,6 +221,31 @@ def build_verse_card(user_id: int, book_id: int, chapter: int, verse: int) -> tu
     is_bm = conn.execute(
         "SELECT 1 FROM bookmarks WHERE user_id = ? AND book_id = ? AND chapter = ? AND verse = ?",
         (user_id, book_id, chapter, verse),
+    ).fetchone()
+
+    # Ищем предыдущий и следующий стих (с переходом через главы и книги)
+    prev_v = conn.execute(
+        """
+        SELECT book_id, chapter, verse FROM verses
+        WHERE (book_id < ?)
+           OR (book_id = ? AND chapter < ?)
+           OR (book_id = ? AND chapter = ? AND verse < ?)
+        ORDER BY book_id DESC, chapter DESC, verse DESC
+        LIMIT 1
+        """,
+        (book_id, book_id, chapter, book_id, chapter, verse),
+    ).fetchone()
+
+    next_v = conn.execute(
+        """
+        SELECT book_id, chapter, verse FROM verses
+        WHERE (book_id > ?)
+           OR (book_id = ? AND chapter > ?)
+           OR (book_id = ? AND chapter = ? AND verse > ?)
+        ORDER BY book_id ASC, chapter ASC, verse ASC
+        LIMIT 1
+        """,
+        (book_id, book_id, chapter, book_id, chapter, verse),
     ).fetchone()
     conn.close()
 
@@ -224,23 +261,116 @@ def build_verse_card(user_id: int, book_id: int, chapter: int, verse: int) -> tu
         f"<b>Новый русский перевод (НРП):</b>\n{nrt_txt}"
     )
 
-    bm_label = "🗑 Удалить из закладок" if is_bm else "🔖 В закладки"
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="💬 Толкование (комментарий)", callback_data=f"comm:{book_id}:{chapter}:{verse}"),
-            InlineKeyboardButton(text=bm_label, callback_data=f"bm_toggle:{book_id}:{chapter}:{verse}"),
-        ],
-        [
-            InlineKeyboardButton(text="⬅️ Вернуться к главе", callback_data=f"chap:{book_id}:{chapter}"),
-        ],
+    step_row = []
+    if prev_v:
+        step_row.append(
+            InlineKeyboardButton(
+                text=f"◀️ {prev_v['chapter']}:{prev_v['verse']}",
+                callback_data=f"verse:{prev_v['book_id']}:{prev_v['chapter']}:{prev_v['verse']}",
+            )
+        )
+    if next_v:
+        step_row.append(
+            InlineKeyboardButton(
+                text=f"{next_v['chapter']}:{next_v['verse']} ▶️",
+                callback_data=f"verse:{next_v['book_id']}:{next_v['chapter']}:{next_v['verse']}",
+            )
+        )
+
+    bm_label = "🗑 Из закладок" if is_bm else "🔖 В закладки"
+    kb_rows = []
+    if step_row:
+        kb_rows.append(step_row)
+    kb_rows.append([
+        InlineKeyboardButton(text="💬 Толкование", callback_data=f"comm:{book_id}:{chapter}:{verse}"),
+        InlineKeyboardButton(text=bm_label, callback_data=f"bm_toggle:{book_id}:{chapter}:{verse}"),
     ])
-    return text, kb
+    kb_rows.append([
+        InlineKeyboardButton(text="⬅️ Вся глава", callback_data=f"chap:{book_id}:{chapter}"),
+    ])
+
+    return text, InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
 
 @router.callback_query(F.data.startswith("verse:"))
 async def show_verse(callback: CallbackQuery):
     _, b, c, v = callback.data.split(":")
     text, kb = build_verse_card(callback.from_user.id, int(b), int(c), int(v))
+    await callback.message.edit_text(text, reply_markup=kb)
+
+
+# --- ПОИСК ПО СЛОВАМ И ФРАЗАМ ПО ВСЕЙ БИБЛИИ ---
+
+def run_bible_search(query: str, page: int = 0, per_page: int = 8) -> tuple[str, InlineKeyboardMarkup]:
+    q_clean = query.strip()
+    q_lower = q_clean.lower()
+
+    conn = get_db()
+    rows = conn.execute(
+        """
+        SELECT v.book_id, v.chapter, v.verse, v.synod, v.nrt, b.short_name
+        FROM verses v
+        JOIN books b ON b.id = v.book_id
+        ORDER BY v.book_id, v.chapter, v.verse
+        """
+    ).fetchall()
+    conn.close()
+
+    matches = []
+    for r in rows:
+        s_txt = r["synod"] or ""
+        n_txt = r["nrt"] or ""
+        if q_lower in s_txt.lower() or q_lower in n_txt.lower():
+            matches.append(r)
+
+    total = len(matches)
+    if total == 0:
+        return (
+            f"По запросу <b>«{html.escape(q_clean)}»</b> ничего не найдено.\n"
+            "Попробуйте изменить окончание слова (например, вместо <code>любви</code> введите <code>любов</code>).",
+            InlineKeyboardMarkup(inline_keyboard=[]),
+        )
+
+    total_pages = (total - 1) // per_page + 1
+    page = max(0, min(page, total_pages - 1))
+    chunk = matches[page * per_page : (page + 1) * per_page]
+
+    lines = [f"🔍 Поиск: <b>«{html.escape(q_clean)}»</b> (найдено: {total}, стр. {page + 1}/{total_pages})\n"]
+    btns = []
+
+    for r in chunk:
+        ref = f"{r['short_name']} {r['chapter']}:{r['verse']}"
+        src_txt = r["synod"] if q_lower in (r["synod"] or "").lower() else (r["nrt"] or "")
+        snippet = src_txt if len(src_txt) <= 110 else src_txt[:107] + "..."
+        lines.append(f"• <b>{ref}</b> — {html.escape(snippet)}")
+        btns.append(
+            InlineKeyboardButton(
+                text=ref,
+                callback_data=f"verse:{r['book_id']}:{r['chapter']}:{r['verse']}",
+            )
+        )
+
+    kb_rows = chunk_buttons(btns, 4)
+
+    nav_row = []
+    if page > 0:
+        nav_row.append(InlineKeyboardButton(text="◀️ Назад", callback_data=f"srch_page:{page - 1}"))
+    if page < total_pages - 1:
+        nav_row.append(InlineKeyboardButton(text="Вперёд ▶️", callback_data=f"srch_page:{page + 1}"))
+    if nav_row:
+        kb_rows.append(nav_row)
+
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+
+@router.callback_query(F.data.startswith("srch_page:"))
+async def search_pagination(callback: CallbackQuery):
+    page = int(callback.data.split(":")[1])
+    query = USER_SEARCH.get(callback.from_user.id, "")
+    if not query:
+        await callback.answer("Поисковый запрос устарел. Отправьте слово заново.")
+        return
+    text, kb = run_bible_search(query, page=page)
     await callback.message.edit_text(text, reply_markup=kb)
 
 
@@ -391,45 +521,50 @@ async def verse_of_the_day(message: Message):
     await message.answer("✨ <b>Стих дня</b>\n\n" + text, reply_markup=kb)
 
 
-# --- БЫСТРЫЙ ПОИСК ПО ССЫЛКЕ (НАПРИМЕР: "Ин 3:16" ИЛИ "Пс 22:1") ---
+# --- ОБРАБОТКА ТЕКСТА: ССЫЛКА НА СТИХ ("Ин 3:16") ИЛИ ПОИСК ПО СЛОВУ ---
 
 @router.message(F.text)
-async def quick_reference(message: Message):
-    m = re.match(r"^\s*([1-4]?\s*[А-Яа-яЁё]+)\.?\s+(\d+)\s*[:.,]\s*(\d+)\s*$", message.text or "")
-    if not m:
-        await message.answer("Используйте кнопки меню ниже или введите ссылку в формате <code>Ин 3:16</code>.")
+async def handle_text_query(message: Message):
+    raw_text = (message.text or "").strip()
+
+    m = re.match(r"^\s*([1-4]?\s*[А-Яа-яЁё]+)\.?\s+(\d+)\s*[:.,]\s*(\d+)\s*$", raw_text)
+    if m:        raw_book = m.group(1).replace(" ", "").lower()
+        chapter, verse = int(m.group(2)), int(m.group(3))
+
+        conn = get_db()
+        books = conn.execute("SELECT id, name, short_name FROM books").fetchall()
+        conn.close()
+
+        found_id = None
+        for b in books:
+            if raw_book in (b["short_name"].lower(), b["name"].lower()) or b["name"].lower().startswith(raw_book):
+                found_id = b["id"]
+                break
+
+        if found_id:
+            text, kb = build_verse_card(message.from_user.id, found_id, chapter, verse)
+            await message.answer(text, reply_markup=kb)
+            return
+
+    if len(raw_text) < 3:
+        await message.answer("Введите слово или фразу длиной от 3 символов (или ссылку вида <code>Ин 3:16</code>).")
         return
 
-    raw_book = m.group(1).replace(" ", "").lower()
-    chapter, verse = int(m.group(2)), int(m.group(3))
-
-    conn = get_db()
-    books = conn.execute("SELECT id, name, short_name FROM books").fetchall()
-    conn.close()
-
-    found_id = None
-    for b in books:
-        if raw_book in (b["short_name"].lower(), b["name"].lower()) or b["name"].lower().startswith(raw_book):
-            found_id = b["id"]
-            break
-
-    if not found_id:
-        await message.answer("Книга не найдена. Попробуйте выбрать её через «📖 Читать Библию».")
-        return
-
-    text, kb = build_verse_card(message.from_user.id, found_id, chapter, verse)
+    USER_SEARCH[message.from_user.id] = raw_text
+    text, kb = run_bible_search(raw_text, page=0)
     await message.answer(text, reply_markup=kb)
 
 
 async def main():
     if not BOT_TOKEN:
-        raise RuntimeError("Не задан BOT_TOKEN в файле .env")
+        raise RuntimeError("Не задан BOT_TOKEN в переменных окружения")
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
     dp.include_router(router)
-    print("Бот запущен! Нажмите Ctrl+C для остановки.")
+    print("Бот запущен!")
     await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
     asyncio.run(main())
+
