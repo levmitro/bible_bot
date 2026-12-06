@@ -28,10 +28,10 @@ DB_PATH = "bible.db"
 logging.basicConfig(level=logging.INFO)
 router = Router()
 
-# Храним выбранный пользователем перевод (synod / nrt) и последний поисковый запрос
 USER_TRANS: dict[int, str] = {}
 USER_SEARCH: dict[int, str] = {}
 
+# (slug для mhc/lop, номер книги на bible.by для mcdonald)
 BIBLE_BY_MAP = {
     1: ("gen", 1), 2: ("ex", 2), 3: ("lev", 3), 4: ("num", 4), 5: ("deut", 5),
     6: ("josh", 6), 7: ("judg", 7), 8: ("ruth", 8), 9: ("1sam", 9), 10: ("2sam", 10),
@@ -40,22 +40,30 @@ BIBLE_BY_MAP = {
     21: ("eccl", 21), 22: ("song", 22), 23: ("isa", 23), 24: ("jer", 24), 25: ("lam", 25),
     26: ("ezek", 26), 27: ("dan", 27), 28: ("hos", 28), 29: ("joel", 29), 30: ("amos", 30),
     31: ("obad", 31), 32: ("jonah", 32), 33: ("mic", 33), 34: ("nah", 34), 35: ("hab", 35),
-    36: ("zeph", 36), 37: ("hag", 37), 38: ("zech", 38), 39: ("mal", 39), (40, "От Матфея"): ("mt", 40),
+    36: ("zeph", 36), 37: ("hag", 37), 38: ("zech", 38), 39: ("mal", 39), 40: ("mt", 40),
+    41: ("mk", 41), 42: ("lk", 42), 43: ("jn", 43), 44: ("acts", 44), 45: ("jas", 59),
+    46: ("1pet", 60), 47: ("2pet", 61), 48: ("1jn", 62), 49: ("2jn", 63), 50: ("3jn", 64),
+    51: ("jude", 65), 52: ("rom", 45), 53: ("1cor", 46), 54: ("2cor", 47), 55: ("gal", 48),
+    56: ("eph", 49), 57: ("phil", 50), 58: ("col", 51), 59: ("1thess", 52), 60: ("2thess", 53),
+    61: ("1tim", 54), 62: ("2tim", 55), 63: ("titus", 56), 64: ("phlm", 57), 65: ("heb", 58),
+    66: ("rev", 66),
 }
-# Восстанавливаем полную карту книг 40..66
-BIBLE_BY_MAP.update({
-    40: ("mt", 40), 41: ("mk", 41), 42: ("lk", 42), 43: ("jn", 43), 44: ("acts", 44),
-    45: ("jas", 59), 46: ("1pet", 60), 47: ("2pet", 61), 48: ("1jn", 62), 49: ("2jn", 63),
-    50: ("3jn", 64), 51: ("jude", 65), 52: ("rom", 45), 53: ("1cor", 46), 54: ("2cor", 47),
-    55: ("gal", 48), 56: ("eph", 49), 57: ("phil", 50), 58: ("col", 51), 59: ("1thess", 52),
-    60: ("2thess", 53), 61: ("1tim", 54), 62: ("2tim", 55), 63: ("titus", 56), 64: ("phlm", 57),
-    65: ("heb", 58), 66: ("rev", 66),
-})
 
 
 def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS comments_multi (
+            source TEXT NOT NULL,
+            book_id INTEGER NOT NULL,
+            chapter INTEGER NOT NULL,
+            verse INTEGER NOT NULL,
+            comment_text TEXT NOT NULL,
+            PRIMARY KEY (source, book_id, chapter, verse)
+        )
+    """)
+    conn.commit()
     return conn
 
 
@@ -223,7 +231,6 @@ def build_verse_card(user_id: int, book_id: int, chapter: int, verse: int) -> tu
         (user_id, book_id, chapter, verse),
     ).fetchone()
 
-    # Ищем предыдущий и следующий стих (с переходом через главы и книги)
     prev_v = conn.execute(
         """
         SELECT book_id, chapter, verse FROM verses
@@ -282,7 +289,7 @@ def build_verse_card(user_id: int, book_id: int, chapter: int, verse: int) -> tu
     if step_row:
         kb_rows.append(step_row)
     kb_rows.append([
-        InlineKeyboardButton(text="💬 Толкование", callback_data=f"comm:{book_id}:{chapter}:{verse}"),
+        InlineKeyboardButton(text="💬 Толкование", callback_data=f"comm_menu:{book_id}:{chapter}:{verse}"),
         InlineKeyboardButton(text=bm_label, callback_data=f"bm_toggle:{book_id}:{chapter}:{verse}"),
     ])
     kb_rows.append([
@@ -297,8 +304,6 @@ async def show_verse(callback: CallbackQuery):
     _, b, c, v = callback.data.split(":")
     text, kb = build_verse_card(callback.from_user.id, int(b), int(c), int(v))
     await callback.message.edit_text(text, reply_markup=kb)
-
-
 # --- ПОИСК ПО СЛОВАМ И ФРАЗАМ ПО ВСЕЙ БИБЛИИ ---
 
 def run_bible_search(query: str, page: int = 0, per_page: int = 8) -> tuple[str, InlineKeyboardMarkup]:
@@ -374,75 +379,101 @@ async def search_pagination(callback: CallbackQuery):
     await callback.message.edit_text(text, reply_markup=kb)
 
 
-# --- КОММЕНТАРИИ / ТОЛКОВАНИЯ К СТИХУ ---
+# --- МЕНЮ И ЗАГРУЗКА ТОЛКОВАНИЙ (МАКДОНАЛЬД, МЭТЬЮ ГЕНРИ, ПРИМЕЧАНИЯ) ---
 
-async def fetch_commentary(book_id: int, chapter: int, verse: int) -> str:
+@router.callback_query(F.data.startswith("comm_menu:"))
+async def commentary_menu(callback: CallbackQuery):
+    _, b, c, v = callback.data.split(":")
+    book_id, chapter, verse = int(b), int(c), int(v)
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📘 Уильям Макдональд", callback_data=f"comm_src:mcd:{book_id}:{chapter}:{verse}")],
+        [InlineKeyboardButton(text="📙 Мэтью Генри", callback_data=f"comm_src:mhc:{book_id}:{chapter}:{verse}")],
+        [InlineKeyboardButton(text="📝 Примечания из базы", callback_data=f"comm_src:db:{book_id}:{chapter}:{verse}")],
+        [InlineKeyboardButton(text="⬅️ Назад к стиху", callback_data=f"verse:{book_id}:{chapter}:{verse}")],
+    ])
+    await callback.message.edit_text("Выберите автора толкования:", reply_markup=kb)
+async def fetch_commentary_by_source(source: str, book_id: int, chapter: int, verse: int) -> str:
     conn = get_db()
+
+    if source == "db":
+        old = conn.execute(
+            "SELECT comment_text FROM comments_cache WHERE book_id = ? AND chapter = ? AND verse = ?",
+            (book_id, chapter, verse),
+        ).fetchone()
+        conn.close()
+        return old["comment_text"] if old else "Для этого стиха нет встроенного примечания в базе. Попробуйте выбрать Макдональда или Мэтью Генри."
+
     cached = conn.execute(
-        "SELECT comment_text FROM comments_cache WHERE book_id = ? AND chapter = ? AND verse = ?",
-        (book_id, chapter, verse),
+        "SELECT comment_text FROM comments_multi WHERE source = ? AND book_id = ? AND chapter = ? AND verse = ?",
+        (source, book_id, chapter, verse),
     ).fetchone()
     if cached:
         conn.close()
         return cached["comment_text"]
 
-    code, _ = BIBLE_BY_MAP.get(book_id, ("gen", 1))
+    slug, b_by_num = BIBLE_BY_MAP.get(book_id, ("gen", 1))
     base = "https://" + "bible.by"
-    urls = [
-        f"{base}/mhc/{code}/{chapter}/",
-        f"{base}/lop/{code}/{chapter}/",
-    ]
+
+    if source == "mcd":
+        url = f"{base}/mcdonald/{b_by_num}/{chapter}/"
+        title = "📘 Комментарий Уильяма Макдональда"
+    else:
+        url = f"{base}/mhc/{slug}/{chapter}/"
+        title = "📙 Толкование Мэтью Генри"
+
     extracted = ""
-    async with aiohttp.ClientSession() as session:
-        for url in urls:
-            try:
-                async with session.get(url, timeout=aiohttp.ClientTimeout(total=12)) as resp:
-                    if resp.status != 200:
-                        continue
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    async with aiohttp.ClientSession(headers=headers) as session:
+        try:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                if resp.status == 200:
                     page_html = await resp.text()
                     soup = BeautifulSoup(page_html, "html.parser")
-                    paragraphs = [p.get_text(" ", strip=True) for p in soup.find_all(["p", "div"]) if len(p.get_text(strip=True)) > 80]
-                    verse_blocks = [
-                        p for p in paragraphs
-                        if re.match(rf"^(Ст\.|Стих)?\s*{verse}\b", p) or f" {verse}." in p[:15]
+                    blocks = [
+                        p.get_text(" ", strip=True)
+                        for p in soup.find_all(["p", "div"])
+                        if len(p.get_text(strip=True)) > 70 and not p.find(["p", "div"])
                     ]
-                    source_name = "Толкование Мэтью Генри" if "/mhc/" in url else "Толкование А.П. Лопухина"
+                    verse_blocks = [
+                        p for p in blocks
+                        if re.match(rf"^(Ст\.|Стих)?\s*{verse}\b", p)
+                        or f"{chapter}:{verse}" in p[:25]
+                        or f" {verse}." in p[:18]
+                    ]
                     if verse_blocks:
-                        extracted = f"📚 <b>{source_name}</b>:\n\n" + "\n\n".join(verse_blocks[:2])
-                        break
-                    elif paragraphs:
-                        extracted = f"📚 <b>{source_name} (обзор главы {chapter})</b>:\n\n" + "\n\n".join(paragraphs[:2])
-                        break
-            except Exception:
-                continue
+                        extracted = f"<b>{title}</b>\n\n" + "\n\n".join(verse_blocks[:3])
+                    elif blocks:
+                        extracted = f"<b>{title} (обзор главы {chapter})</b>\n\n" + "\n\n".join(blocks[:3])
+        except Exception:
+            pass
 
     if not extracted:
-        extracted = (
-            "Для этого стиха нет встроенного примечания в базе, а внешнее толкование не загрузилось. "
-            "Сравните формулировки в Синодальном и Новом русском переводе выше."
-        )
+        conn.close()
+        return f"Не удалось загрузить {title} для этого стиха с сайта. Попробуйте выбрать другой источник."
 
-    if len(extracted) > 3500:
-        extracted = extracted[:3500] + "..."
+    if len(extracted) > 3600:
+        extracted = extracted[:3600] + "..."
 
     conn.execute(
-        "INSERT OR REPLACE INTO comments_cache (book_id, chapter, verse, comment_text) VALUES (?, ?, ?, ?)",
-        (book_id, chapter, verse, extracted),
+        "INSERT OR REPLACE INTO comments_multi (source, book_id, chapter, verse, comment_text) VALUES (?, ?, ?, ?, ?)",
+        (source, book_id, chapter, verse, extracted),
     )
     conn.commit()
     conn.close()
     return extracted
 
 
-@router.callback_query(F.data.startswith("comm:"))
-async def show_commentary(callback: CallbackQuery):
-    _, b, c, v = callback.data.split(":")
+@router.callback_query(F.data.startswith("comm_src:"))
+async def show_commentary_source(callback: CallbackQuery):
+    _, source, b, c, v = callback.data.split(":")
     book_id, chapter, verse = int(b), int(c), int(v)
     await callback.answer("Загружаю толкование...")
-    comment = await fetch_commentary(book_id, chapter, verse)
+    comment = await fetch_commentary_by_source(source, book_id, chapter, verse)
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⬅️ Назад к стиху", callback_data=f"verse:{book_id}:{chapter}:{verse}")]
+        [InlineKeyboardButton(text="🔄 Другой комментатор", callback_data=f"comm_menu:{book_id}:{chapter}:{verse}")],
+        [InlineKeyboardButton(text="⬅️ Назад к стиху", callback_data=f"verse:{book_id}:{chapter}:{verse}")],
     ])
     await callback.message.edit_text(comment, reply_markup=kb)
 
@@ -521,7 +552,6 @@ async def verse_of_the_day(message: Message):
     await message.answer("✨ <b>Стих дня</b>\n\n" + text, reply_markup=kb)
 
 
-# --- ОБРАБОТКА ТЕКСТА: ССЫЛКА НА СТИХ ("Ин 3:16") ИЛИ ПОИСК ПО СЛОВУ ---
 # --- ОБРАБОТКА ТЕКСТА: ССЫЛКА НА СТИХ ("Ин 3:16") ИЛИ ПОИСК ПО СЛОВУ ---
 
 @router.message(F.text)
