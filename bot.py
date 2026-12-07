@@ -1,22 +1,31 @@
 import asyncio
+import hashlib
 import html
+import io
 import logging
 import os
 import re
 import sqlite3
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
+from urllib.request import urlretrieve
+
 import aiohttp
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
+from PIL import Image, ImageDraw, ImageFont
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import CommandStart
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InlineQuery,
+    InlineQueryResultArticle,
+    InputTextMessageContent,
     KeyboardButton,
     Message,
     ReplyKeyboardMarkup,
@@ -25,14 +34,14 @@ from aiogram.types import (
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 DB_PATH = "bible.db"
+FONT_CACHE_PATH = "DejaVuSans.ttf"
 
 logging.basicConfig(level=logging.INFO)
 router = Router()
 
-# Состояния пользователей в памяти
 USER_TRANS: dict[int, str] = {}
-USER_SEARCH: dict[int, dict] = {}  # {uid: {"q": str, "scope": "ALL"|"OT"|"NT"}}
-USER_NOTE_WAIT: dict[int, tuple[int, int, int]] = {}  # {uid: (book_id, chapter, verse)}
+USER_SEARCH: dict[int, dict] = {}
+USER_NOTE_WAIT: dict[int, tuple[int, int, int]] = {}
 
 BIBLE_BY_MAP = {
     1: ("gen", 1), 2: ("ex", 2), 3: ("lev", 3), 4: ("num", 4), 5: ("deut", 5),
@@ -49,6 +58,61 @@ BIBLE_BY_MAP = {
     56: ("eph", 49), 57: ("phil", 50), 58: ("col", 51), 59: ("1thess", 52), 60: ("2thess", 53),
     61: ("1tim", 54), 62: ("2tim", 55), 63: ("titus", 56), 64: ("phlm", 57), 65: ("heb", 58),
     66: ("rev", 66),
+}
+
+MOOD_COLLECTIONS: dict[str, tuple[str, str, list[tuple[int, int, int]]]] = {
+    "anxiety": (
+        "🌊 Тревога и страх",
+        "Слова Божьего мира и поддержки, когда на душе неспокойно.",
+        [(57, 4, 6), (57, 4, 7), (23, 41, 10), (19, 22, 4), (46, 5, 7), (43, 14, 27), (40, 6, 34)],
+    ),
+    "sadness": (
+        "🕊 Уныние и усталость",
+        "Утешение и обновление сил, когда тяжело и опускаются руки.",
+        [(40, 11, 28), (19, 33, 19), (23, 40, 31), (54, 4, 16), (19, 41, 12), (52, 8, 28)],
+    ),
+    "gratitude": (
+        "☀️ Благодарность и радость",
+        "Стихи для хвалы, радости и благодарного сердца.",
+        [(59, 5, 16), (59, 5, 18), (19, 117, 24), (57, 4, 4), (19, 102, 2), (45, 1, 17)],
+    ),
+    "wisdom": (
+        "🧭 Мудрость в решениях",
+        "Наставление, когда нужно сделать важный выбор и понять путь.",
+        [(45, 1, 5), (20, 3, 5), (20, 3, 6), (19, 31, 8), (19, 118, 105), (20, 16, 9)],
+    ),
+    "forgiveness": (
+        "🤍 Прощение и мир",
+        "О Божьем прощении, примирении и любви к ближним.",
+        [(48, 1, 9), (56, 4, 32), (58, 3, 13), (40, 6, 14), (19, 102, 12), (52, 12, 18)],
+    ),
+    "faith": (
+        "🔥 Надежда и вера",
+        "Укрепление в вере и уповании на Божьи обетования.",
+        [(65, 11, 1), (52, 15, 13), (24, 29, 11), (41, 11, 24), (52, 10, 17), (19, 45, 2)],
+    ),
+}
+
+READING_PLANS: dict[str, tuple[str, list[tuple[int, int]]]] = {
+    "gospels_30": (
+        "✝️ Евангелия за 30 дней",
+        [(40, c) for c in range(1, 29)]
+        + [(41, c) for c in range(1, 17)]
+        + [(42, c) for c in range(1, 25)]
+        + [(43, c) for c in range(1, 22)],
+    ),
+    "ps_prov_30": (
+        "📜 Псалтирь и Притчи (30 дней)",
+        [(19, c) for c in range(1, 61)] + [(20, c) for c in range(1, 32)],
+    ),
+    "nt_90": (
+        "📖 Новый Завет за 90 дней",
+        [(b, c) for b in range(40, 67) for c in range(1, {
+            40: 28, 41: 16, 42: 24, 43: 21, 44: 28, 45: 5, 46: 5, 47: 3, 48: 5, 49: 1,
+            50: 1, 51: 1, 52: 16, 53: 16, 54: 13, 55: 6, 56: 6, 57: 4, 58: 4, 59: 5,
+            60: 3, 61: 6, 62: 4, 63: 3, 64: 1, 65: 13, 66: 22
+        }[b] + 1)],
+    ),
 }
 
 
@@ -79,6 +143,13 @@ def get_db():
             tz_offset INTEGER NOT NULL DEFAULT 10,
             last_sent_date TEXT DEFAULT ''
         );
+        CREATE TABLE IF NOT EXISTS reading_progress (
+            user_id INTEGER PRIMARY KEY,
+            plan_id TEXT NOT NULL DEFAULT 'gospels_30',
+            current_day INTEGER NOT NULL DEFAULT 1,
+            streak INTEGER NOT NULL DEFAULT 0,
+            last_done_date TEXT DEFAULT ''
+        );
     """)
     conn.commit()
     return conn
@@ -88,7 +159,8 @@ def main_menu_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="📖 Читать Библию"), KeyboardButton(text="🔍 Поиск по слову")],
-            [KeyboardButton(text="✨ Стих дня"), KeyboardButton(text="🔔 Утренний стих")],
+            [KeyboardButton(text="✨ Стих дня"), KeyboardButton(text="💛 Подборки по темам")],
+            [KeyboardButton(text="📅 План чтения"), KeyboardButton(text="🔔 Утренний стих")],
             [KeyboardButton(text="🔖 Закладки и заметки"), KeyboardButton(text="🔄 Перевод: Синод / НРП")],
         ],
         resize_keyboard=True,
@@ -99,8 +171,6 @@ def chunk_buttons(buttons: list[InlineKeyboardButton], cols: int) -> list[list[I
     return [buttons[i:i + cols] for i in range(0, len(buttons), cols)]
 
 
-# --- ГЛАВНОЕ МЕНЮ ---
-
 @router.message(CommandStart())
 async def cmd_start(message: Message):
     USER_TRANS.setdefault(message.from_user.id, "synod")
@@ -110,8 +180,9 @@ async def cmd_start(message: Message):
         "• <b>📖 Читать Библию</b> — выбор книги, главы и стиха\n"
         "• <b>Отрывок по ссылке</b> — напишите <code>Ин 3:16</code> или диапазон <code>Ин 3:16-21</code>\n"
         "• <b>🔍 Умный поиск</b> — введите одно или несколько слов (например: <code>вера горы</code>)\n"
-        "• <b>🔔 Утренний стих</b> — настройка ежедневной рассылки\n"
-        "• <b>✏️ Личные заметки</b> и толкования (Макдональд, Мэтью Генри) внутри каждого стиха.",
+        "• <b>💛 Подборки по темам</b> — стихи для разных жизненных ситуаций\n"
+        "• <b>📅 План чтения</b> — ежедневное чтение с отслеживанием серии дней\n"
+        "• <b>🖼 Открытки и толкования</b> — внутри каждого стиха, а также быстрый поиск через <code>@бот</code> в любом чате.",
         reply_markup=main_menu_kb(),
     )
 
@@ -124,8 +195,6 @@ async def toggle_translation(message: Message):
     USER_TRANS[uid] = new_tr
     label = "Синодальный перевод (SYNOD)" if new_tr == "synod" else "Новый русский перевод (НРП)"
     await message.answer(f"Основной перевод переключен на: <b>{label}</b>")
-
-
 @router.message(F.text == "🔍 Поиск по слову")
 async def ask_search(message: Message):
     USER_NOTE_WAIT.pop(message.from_user.id, None)
@@ -134,7 +203,7 @@ async def ask_search(message: Message):
         "Введите одно или несколько слов (от 3 символов) — бот найдёт стихи, где встречаются <b>все</b> эти слова.\n"
         "<i>Примеры:</i> <code>любовь</code>, <code>вера горы</code>, <code>не бойся я с тобою</code>"
     )
-# --- НАВИГАЦИЯ ПО КНИГАМ, ГЛАВАМ И СТИХАМ ---
+
 
 @router.message(F.text == "📖 Читать Библию")
 async def choose_testament(message: Message):
@@ -238,8 +307,6 @@ async def show_chapter(callback: CallbackQuery):
     await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
-# --- КАРТОЧКА СТИХА (ПЕРЕЛИСТЫВАНИЕ + ЗАМЕТКИ + ТОЛКОВАНИЯ) ---
-
 def build_verse_card(user_id: int, book_id: int, chapter: int, verse: int) -> tuple[str, InlineKeyboardMarkup]:
     conn = get_db()
     book = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
@@ -314,24 +381,23 @@ def build_verse_card(user_id: int, book_id: int, chapter: int, verse: int) -> tu
         kb_rows.append(step_row)
     kb_rows.append([
         InlineKeyboardButton(text="💬 Толкование", callback_data=f"comm_menu:{book_id}:{chapter}:{verse}"),
-        InlineKeyboardButton(text=note_label, callback_data=f"note_edit:{book_id}:{chapter}:{verse}"),
+        InlineKeyboardButton(text="🖼 Открытка", callback_data=f"card_menu:{book_id}:{chapter}:{verse}"),
     ])
     kb_rows.append([
+        InlineKeyboardButton(text=note_label, callback_data=f"note_edit:{book_id}:{chapter}:{verse}"),
         InlineKeyboardButton(text=bm_label, callback_data=f"bm_toggle:{book_id}:{chapter}:{verse}"),
+    ])
+    kb_rows.append([
         InlineKeyboardButton(text="⬅️ Вся глава", callback_data=f"chap:{book_id}:{chapter}"),
     ])
 
     return text, InlineKeyboardMarkup(inline_keyboard=kb_rows)
-
-
 @router.callback_query(F.data.startswith("verse:"))
 async def show_verse(callback: CallbackQuery):
     _, b, c, v = callback.data.split(":")
     text, kb = build_verse_card(callback.from_user.id, int(b), int(c), int(v))
     await callback.message.edit_text(text, reply_markup=kb)
 
-
-# --- ЧТЕНИЕ ДИАПАЗОНА СТИХОВ (НАПРИМЕР: Ин 3:16-21) ---
 
 def build_range_card(user_id: int, book_id: int, chapter: int, v_start: int, v_end: int, trans_override: str | None = None) -> tuple[str, InlineKeyboardMarkup]:
     if v_start > v_end:
@@ -379,8 +445,160 @@ async def switch_range_translation(callback: CallbackQuery):
     _, b, c, vs, ve, tr = callback.data.split(":")
     text, kb = build_range_card(callback.from_user.id, int(b), int(c), int(vs), int(ve), trans_override=tr)
     await callback.message.edit_text(text, reply_markup=kb)
-# --- ЛИЧНЫЕ ЗАМЕТКИ К СТИХАМ ---
 
+
+CARD_THEMES: dict[str, tuple[str, tuple[int, int, int], tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]] = {
+    "parchment": ("📜 Тёплый пергамент", (248, 241, 227), (235, 222, 198), (58, 44, 30), (140, 105, 68)),
+    "midnight": ("🌌 Ночное небо", (22, 30, 48), (36, 52, 82), (242, 244, 248), (185, 162, 108)),
+    "olive": ("🌿 Оливковый сад", (236, 242, 234), (214, 226, 210), (38, 52, 38), (98, 124, 94)),
+    "sunrise": ("🌅 Утренний рассвет", (252, 236, 226), (245, 212, 194), (66, 40, 36), (168, 98, 82)),
+}
+
+
+def get_cyrillic_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "C:\\Windows\\Fonts\\arialbd.ttf" if bold else "C:\\Windows\\Fonts\\arial.ttf",
+        FONT_CACHE_PATH,
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except Exception:
+                continue
+    try:
+        urlretrieve(
+            "https://github.com",
+            FONT_CACHE_PATH,
+        )
+        return ImageFont.truetype(FONT_CACHE_PATH, size=size)
+    except Exception:
+        return ImageFont.load_default()
+
+
+def render_verse_card_image(verse_text: str, reference: str, theme_key: str = "parchment") -> io.BytesIO:
+    _, c_top, c_bot, c_text, c_accent = CARD_THEMES.get(theme_key, CARD_THEMES["parchment"])
+    W, H = 1080, 1080
+    img = Image.new("RGB", (W, H), c_top)
+    draw = ImageDraw.Draw(img)
+
+    for y in range(H):
+        t = y / (H - 1)
+        r = int(c_top[0] * (1 - t) + c_bot[0] * t)
+        g = int(c_top[1] * (1 - t) + c_bot[1] * t)
+        b = int(c_top[2] * (1 - t) + c_bot[2] * t)
+        draw.line([(0, y), (W, y)], fill=(r, g, b))
+
+    margin = 64
+    draw.rectangle([margin, margin, W - margin, H - margin], outline=c_accent, width=3)
+    draw.rectangle([margin + 12, margin + 12, W - margin - 12, H - margin - 12], outline=c_accent, width=1)
+
+    clean_text = verse_text.strip()
+    if len(clean_text) <= 110:
+        font_size = 50
+    elif len(clean_text) <= 200:
+        font_size = 42
+    elif len(clean_text) <= 320:
+        font_size = 36
+    else:
+        font_size = 30
+
+    font_body = get_cyrillic_font(font_size, bold=False)
+    font_ref = get_cyrillic_font(34, bold=True)
+
+    max_text_w = W - 220
+    words = clean_text.split()
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        test = f"{cur} {w}".strip()
+        bbox = draw.textbbox((0, 0), test, font=font_body)
+        if bbox[2] - bbox[0] <= max_text_w:
+            cur = test
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+
+    line_h = int(font_size * 1.42)
+    total_block_h = len(lines) * line_h + 90
+    start_y = max(130, (H - total_block_h) // 2)
+
+    draw.line([(W // 2 - 60, start_y - 36), (W // 2 + 60, start_y - 36)], fill=c_accent, width=3)
+
+    y = start_y
+    for line in lines:
+        bbox = draw.textbbox((0, 0), line, font=font_body)
+        lw = bbox[2] - bbox[0]
+        draw.text(((W - lw) // 2, y), line, font=font_body, fill=c_text)
+        y += line_h
+
+    y += 26
+    draw.line([(W // 2 - 45, y), (W // 2 + 45, y)], fill=c_accent, width=2)
+    y += 22
+    rbbox = draw.textbbox((0, 0), reference, font=font_ref)
+    rw = rbbox[2] - rbbox[0]
+    draw.text(((W - rw) // 2, y), reference, font=font_ref, fill=c_accent)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    return buf
+
+
+@router.callback_query(F.data.startswith("card_menu:"))
+async def card_theme_menu(callback: CallbackQuery):
+    _, b, c, v = callback.data.split(":")
+    book_id, chapter, verse = int(b), int(c), int(v)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="📜 Пергамент", callback_data=f"card_gen:parchment:{book_id}:{chapter}:{verse}"),
+            InlineKeyboardButton(text="🌌 Ночь", callback_data=f"card_gen:midnight:{book_id}:{chapter}:{verse}"),
+        ],
+        [
+            InlineKeyboardButton(text="🌿 Олива", callback_data=f"card_gen:olive:{book_id}:{chapter}:{verse}"),
+            InlineKeyboardButton(text="🌅 Рассвет", callback_data=f"card_gen:sunrise:{book_id}:{chapter}:{verse}"),
+        ],
+        [InlineKeyboardButton(text="⬅️ Назад к стиху", callback_data=f"verse:{book_id}:{chapter}:{verse}")],
+    ])
+    await callback.message.edit_text("🖼 Выберите оформление открытки (в вашем выбранном переводе):", reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("card_gen:"))
+async def send_verse_card_photo(callback: CallbackQuery):
+    _, theme, b, c, v = callback.data.split(":")
+    book_id, chapter, verse = int(b), int(c), int(v)
+    uid = callback.from_user.id
+    trans = USER_TRANS.get(uid, "synod")
+
+    conn = get_db()
+    book = conn.execute("SELECT name, short_name FROM books WHERE id = ?", (book_id,)).fetchone()
+    row = conn.execute(
+        "SELECT synod, nrt FROM verses WHERE book_id = ? AND chapter = ? AND verse = ?",
+        (book_id, chapter, verse),
+    ).fetchone()
+    conn.close()
+
+    if not row:
+        await callback.answer("Стих не найден", show_alert=True)
+        return
+
+    await callback.answer("Создаю открытку...")
+    verse_text = row[trans] or row["synod"] or ""
+    tr_short = "Синод." if trans == "synod" else "НРП"
+    ref = f"{book['name']} {chapter}:{verse} ({tr_short})"
+
+    img_buf = render_verse_card_image(verse_text, ref, theme_key=theme)
+    photo = BufferedInputFile(img_buf.read(), filename=f"verse_{book_id}_{chapter}_{verse}.png")
+    await callback.message.answer_photo(
+        photo=photo,
+        caption=f"🖼 <b>{book['name']} {chapter}:{verse}</b>",
+    )
 @router.callback_query(F.data.startswith("note_edit:"))
 async def prompt_note(callback: CallbackQuery):
     _, b, c, v = callback.data.split(":")
@@ -431,8 +649,6 @@ async def delete_note(callback: CallbackQuery):
     text, kb = build_verse_card(uid, book_id, chapter, verse)
     await callback.message.answer(text, reply_markup=kb)
 
-
-# --- УМНЫЙ ПОИСК ПО НЕСКОЛЬКИМ СЛОВАМ И ЗАВЕТАМ ---
 
 def run_bible_search(query: str, scope: str = "ALL", page: int = 0, per_page: int = 7) -> tuple[str, InlineKeyboardMarkup]:
     q_clean = query.strip()
@@ -538,7 +754,7 @@ async def search_pagination(callback: CallbackQuery):
         return
     text, kb = run_bible_search(state["q"], scope=state["scope"], page=page)
     await callback.message.edit_text(text, reply_markup=kb)
-# --- ТОЛКОВАНИЯ (МАКДОНАЛЬД, МЭТЬЮ ГЕНРИ, ПРИМЕЧАНИЯ) ---
+
 
 @router.callback_query(F.data.startswith("comm_menu:"))
 async def commentary_menu(callback: CallbackQuery):
@@ -552,8 +768,6 @@ async def commentary_menu(callback: CallbackQuery):
         [InlineKeyboardButton(text="⬅️ Назад к стиху", callback_data=f"verse:{book_id}:{chapter}:{verse}")],
     ])
     await callback.message.edit_text("Выберите автора толкования:", reply_markup=kb)
-
-
 async def fetch_commentary_by_source(source: str, book_id: int, chapter: int, verse: int) -> str:
     conn = get_db()
     if source == "db":
@@ -630,7 +844,7 @@ async def show_commentary_source(callback: CallbackQuery):
         [InlineKeyboardButton(text="⬅️ Назад к стиху", callback_data=f"verse:{book_id}:{chapter}:{verse}")],
     ])
     await callback.message.edit_text(comment, reply_markup=kb)
-# --- ЗАКЛАДКИ И ЗАМЕТКИ ---
+
 
 @router.callback_query(F.data.startswith("bm_toggle:"))
 async def toggle_bookmark(callback: CallbackQuery):
@@ -702,8 +916,250 @@ async def list_bookmarks_and_notes(message: Message):
     )
 
 
-# --- СТИХ ДНЯ И УТРЕННЯЯ РАССЫЛКА ПО РАСПИСАНИЮ ---
+def build_mood_menu() -> tuple[str, InlineKeyboardMarkup]:
+    text = (
+        "💛 <b>Подборки стихов по душевным состояниям</b>\n\n"
+        "Выберите тему, которая откликается вам прямо сейчас:"
+    )
+    btns = [
+        InlineKeyboardButton(text=title, callback_data=f"mood:{key}")
+        for key, (title, _, _) in MOOD_COLLECTIONS.items()
+    ]
+    return text, InlineKeyboardMarkup(inline_keyboard=chunk_buttons(btns, 2))
 
+
+@router.message(F.text == "💛 Подборки по темам")
+async def mood_collections_menu(message: Message):
+    USER_NOTE_WAIT.pop(message.from_user.id, None)
+    text, kb = build_mood_menu()
+    await message.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data == "mood_back")
+async def mood_collections_back(callback: CallbackQuery):
+    text, kb = build_mood_menu()
+    await callback.message.edit_text(text, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("mood:"))
+async def show_mood_collection(callback: CallbackQuery):
+    key = callback.data.split(":")[1]
+    if key not in MOOD_COLLECTIONS:
+        await callback.answer("Подборка не найдена")
+        return
+
+    title, desc, refs = MOOD_COLLECTIONS[key]
+    trans = USER_TRANS.get(callback.from_user.id, "synod")
+
+    conn = get_db()
+    lines = [f"<b>{title}</b>\n<i>{html.escape(desc)}</i>\n"]
+    btns = []
+    for b_id, ch, vs in refs:
+        book = conn.execute("SELECT short_name FROM books WHERE id = ?", (b_id,)).fetchone()
+        row = conn.execute(
+            "SELECT synod, nrt FROM verses WHERE book_id = ? AND chapter = ? AND verse = ?",
+            (b_id, ch, vs),
+        ).fetchone()
+        if book and row:
+            ref_str = f"{book['short_name']} {ch}:{vs}"
+            v_txt = row[trans] or row["synod"] or ""
+            snippet = v_txt if len(v_txt) <= 130 else v_txt[:127] + "..."
+            lines.append(f"• <b>{ref_str}</b> — {html.escape(snippet)}")
+            btns.append(InlineKeyboardButton(text=ref_str, callback_data=f"verse:{b_id}:{ch}:{vs}"))
+    conn.close()
+
+    rows = chunk_buttons(btns, 3)
+    rows.append([InlineKeyboardButton(text="⬅️ Все темы", callback_data="mood_back")])
+    await callback.message.edit_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+def get_user_today_str(user_id: int) -> str:
+    conn = get_db()
+    sub = conn.execute("SELECT tz_offset FROM daily_subs WHERE user_id = ?", (user_id,)).fetchone()
+    conn.close()
+    tz = sub["tz_offset"] if sub else 10
+    return (datetime.now(timezone.utc) + timedelta(hours=tz)).strftime("%Y-%m-%d")
+
+
+def get_user_yesterday_str(user_id: int) -> str:
+    conn = get_db()
+    sub = conn.execute("SELECT tz_offset FROM daily_subs WHERE user_id = ?", (user_id,)).fetchone()
+    conn.close()
+    tz = sub["tz_offset"] if sub else 10
+    return (datetime.now(timezone.utc) + timedelta(hours=tz) - timedelta(days=1)).strftime("%Y-%m-%d")
+
+
+def build_reading_plan_ui(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    conn = get_db()
+    prog = conn.execute(
+        "SELECT plan_id, current_day, streak, last_done_date FROM reading_progress WHERE user_id = ?",
+        (user_id,),
+    ).fetchone()
+    if not prog:
+        conn.execute(
+            "INSERT INTO reading_progress (user_id, plan_id, current_day, streak, last_done_date) VALUES (?, 'gospels_30', 1, 0, '')",
+            (user_id,),
+        )
+        conn.commit()
+        prog = conn.execute(
+            "SELECT plan_id, current_day, streak, last_done_date FROM reading_progress WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+
+    plan_id = prog["plan_id"] if prog["plan_id"] in READING_PLANS else "gospels_30"
+    plan_title, chapters_list = READING_PLANS[plan_id]
+    per_day = 3
+    total_days = (len(chapters_list) + per_day - 1) // per_day
+    cur_day = max(1, min(prog["current_day"], total_days))
+
+    today_str = get_user_today_str(user_id)
+    yesterday_str = get_user_yesterday_str(user_id)
+    done_today = prog["last_done_date"] == today_str
+    display_streak = prog["streak"] if prog["last_done_date"] in (today_str, yesterday_str) else 0
+
+    start_idx = (cur_day - 1) * per_day
+    day_chapters = chapters_list[start_idx : start_idx + per_day]
+
+    ch_labels = []
+    ch_btns = []
+    for b_id, ch in day_chapters:
+        b_row = conn.execute("SELECT short_name FROM books WHERE id = ?", (b_id,)).fetchone()
+        b_name = b_row["short_name"] if b_row else f"Кн.{b_id}"
+        label = f"{b_name} {ch}"
+        ch_labels.append(label)
+        ch_btns.append(InlineKeyboardButton(text=f"📖 {label}", callback_data=f"chap:{b_id}:{ch}"))
+    conn.close()
+
+    pct = int(((cur_day - (0 if done_today else 1)) / total_days) * 100)
+    filled = max(0, min(10, pct // 10))
+    bar = "🟩" * filled + "⬜" * (10 - filled)
+
+    status_line = "✅ <b>Сегодняшний день уже отмечен!</b>" if done_today else "⏳ <b>Задание на сегодня ждёт выполнения</b>"
+    text = (
+        f"📅 <b>План чтения Библии</b>\n\n"
+        f"План: <b>{plan_title}</b>\n"
+        f"День: <b>{cur_day} из {total_days}</b> ({pct}%)\n"
+        f"{bar}\n"
+        f"🔥 Серия подряд: <b>{display_streak} дн.</b>\n\n"
+        f"📚 <b>Читать сегодня:</b> {', '.join(ch_labels)}\n"
+        f"{status_line}"
+    )
+
+    rows = [ch_btns]
+    if not done_today:
+        rows.append([InlineKeyboardButton(text="✅ Отметить день прочитанным", callback_data="rplan_done")])
+    else:
+        rows.append([InlineKeyboardButton(text="⏭ Перейти к следующему дню", callback_data="rplan_next")])
+
+    rows.append([
+        InlineKeyboardButton(text="🔄 Сменить план", callback_data="rplan_choose"),
+        InlineKeyboardButton(text="🔁 Начать заново", callback_data="rplan_reset"),
+    ])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.message(F.text == "📅 План чтения")
+async def reading_plan_menu(message: Message):
+    USER_NOTE_WAIT.pop(message.from_user.id, None)
+    text, kb = build_reading_plan_ui(message.from_user.id)
+    await message.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data == "rplan_done")
+async def reading_plan_mark_done(callback: CallbackQuery):
+    uid = callback.from_user.id
+    today_str = get_user_today_str(uid)
+    yesterday_str = get_user_yesterday_str(uid)
+
+    conn = get_db()
+    prog = conn.execute(
+        "SELECT plan_id, current_day, streak, last_done_date FROM reading_progress WHERE user_id = ?",
+        (uid,),
+    ).fetchone()
+    if prog and prog["last_done_date"] != today_str:
+        new_streak = (prog["streak"] + 1) if prog["last_done_date"] == yesterday_str else 1
+        conn.execute(
+            "UPDATE reading_progress SET streak = ?, last_done_date = ? WHERE user_id = ?",
+            (new_streak, today_str, uid),
+        )
+        conn.commit()
+    conn.close()
+
+    await callback.answer("🔥 Отлично! День засчитан в серию!")
+    text, kb = build_reading_plan_ui(uid)
+    await callback.message.edit_text(text, reply_markup=kb)
+
+
+@router.callback_query(F.data == "rplan_next")
+async def reading_plan_next_day(callback: CallbackQuery):
+    uid = callback.from_user.id
+    conn = get_db()
+    prog = conn.execute("SELECT plan_id, current_day FROM reading_progress WHERE user_id = ?", (uid,)).fetchone()
+    if prog:
+        plan_id = prog["plan_id"] if prog["plan_id"] in READING_PLANS else "gospels_30"
+        total_days = (len(READING_PLANS[plan_id][1]) + 2) // 3
+        next_day = min(total_days, prog["current_day"] + 1)
+        conn.execute(
+            "UPDATE reading_progress SET current_day = ?, last_done_date = '' WHERE user_id = ?",
+            (next_day, uid),
+        )
+        conn.commit()
+    conn.close()
+
+    await callback.answer("Открыт следующий день плана")
+    text, kb = build_reading_plan_ui(uid)
+    await callback.message.edit_text(text, reply_markup=kb)
+
+
+@router.callback_query(F.data == "rplan_choose")
+async def reading_plan_choose_menu(callback: CallbackQuery):
+    btns = [
+        [InlineKeyboardButton(text=title, callback_data=f"rplan_set:{pid}")]
+        for pid, (title, _) in READING_PLANS.items()
+    ]
+    btns.append([InlineKeyboardButton(text="⬅️ Назад к плану", callback_data="rplan_back")])
+    await callback.message.edit_text("Выберите план чтения Библии:", reply_markup=InlineKeyboardMarkup(inline_keyboard=btns))
+
+
+@router.callback_query(F.data.startswith("rplan_set:"))
+async def reading_plan_set(callback: CallbackQuery):
+    pid = callback.data.split(":")[1]
+    if pid not in READING_PLANS:
+        return
+    uid = callback.from_user.id
+    conn = get_db()
+    conn.execute(
+        """
+        INSERT INTO reading_progress (user_id, plan_id, current_day, streak, last_done_date)
+        VALUES (?, ?, 1, 0, '')
+        ON CONFLICT(user_id) DO UPDATE SET plan_id = excluded.plan_id, current_day = 1, last_done_date = ''
+        """,
+        (uid, pid),
+    )
+    conn.commit()
+    conn.close()
+    await callback.answer("План чтения выбран!")
+    text, kb = build_reading_plan_ui(uid)
+    await callback.message.edit_text(text, reply_markup=kb)
+
+
+@router.callback_query(F.data == "rplan_reset")
+async def reading_plan_reset(callback: CallbackQuery):
+    uid = callback.from_user.id
+    conn = get_db()
+    conn.execute(
+        "UPDATE reading_progress SET current_day = 1, last_done_date = '' WHERE user_id = ?",
+        (uid,),
+    )
+    conn.commit()
+    conn.close()
+    await callback.answer("Прогресс плана сброшен на 1-й день")
+    text, kb = build_reading_plan_ui(uid)
+    await callback.message.edit_text(text, reply_markup=kb)
+
+
+@router.callback_query(F.data == "rplan_back")
+async def reading_plan_back(callback: CallbackQuery):
+    text, kb = build_reading_plan_ui(callback.from_user.id)
+    await callback.message.edit_text(text, reply_markup=kb)
 @router.message(F.text == "✨ Стих дня")
 async def verse_of_the_day(message: Message):
     USER_NOTE_WAIT.pop(message.from_user.id, None)
@@ -748,6 +1204,8 @@ def build_daily_settings_ui(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         rows.append([InlineKeyboardButton(text="🔕 Отключить рассылку", callback_data="dsub_off")])
 
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 @router.message(F.text == "🔔 Утренний стих")
 async def daily_sub_menu(message: Message):
     USER_NOTE_WAIT.pop(message.from_user.id, None)
@@ -831,7 +1289,108 @@ async def daily_scheduler_loop(bot: Bot):
         await asyncio.sleep(60)
 
 
-# --- ОБРАБОТКА ТЕКСТА: ЗАМЕТКА, ДИАПАЗОН (Ин 3:16-21), ССЫЛКА (Ин 3:16) ИЛИ ПОИСК ---
+def find_book_by_prefix(raw_book: str, conn: sqlite3.Connection) -> sqlite3.Row | None:
+    rb = raw_book.replace(" ", "").lower()
+    books = conn.execute("SELECT id, name, short_name FROM books").fetchall()
+    for b in books:
+        if rb in (b["short_name"].lower(), b["name"].lower()) or b["name"].lower().startswith(rb):
+            return b
+    return None
+
+
+@router.inline_query()
+async def inline_bible_query(inline_query: InlineQuery):
+    q = (inline_query.query or "").strip()
+    uid = inline_query.from_user.id
+    trans = USER_TRANS.get(uid, "synod")
+    results: list[InlineQueryResultArticle] = []
+
+    conn = get_db()
+    if not q:
+        rows = conn.execute(
+            """
+            SELECT v.book_id, v.chapter, v.verse, v.synod, v.nrt, b.name, b.short_name
+            FROM verses v JOIN books b ON b.id = v.book_id
+            ORDER BY RANDOM() LIMIT 5
+            """
+        ).fetchall()
+        for r in rows:
+            txt = r[trans] or r["synod"] or ""
+            ref = f"{r['name']} {r['chapter']}:{r['verse']}"
+            uid_hash = hashlib.md5(f"rnd:{r['book_id']}:{r['chapter']}:{r['verse']}".encode()).hexdigest()
+            results.append(
+                InlineQueryResultArticle(
+                    id=uid_hash,
+                    title=f"✨ {ref}",
+                    description=txt[:120],
+                    input_message_content=InputTextMessageContent(
+                        message_text=f"📖 <b>{html.escape(ref)}</b>\n\n{html.escape(txt)}"
+                    ),
+                )
+            )
+    else:
+        m = re.match(r"^\s*([1-4]?\s*[А-Яа-яЁё]+)\.?\s+(\d+)\s*[:.,]\s*(\d+)(?:\s*[-–—]\s*(\d+))?\s*$", q)
+        if m:
+            book = find_book_by_prefix(m.group(1), conn)
+            if book:
+                ch = int(m.group(2))
+                vs = int(m.group(3))
+                ve = int(m.group(4)) if m.group(4) else vs
+                if vs > ve:
+                    vs, ve = ve, vs
+                rows = conn.execute(
+                    "SELECT verse, synod, nrt FROM verses WHERE book_id = ? AND chapter = ? AND verse BETWEEN ? AND ? ORDER BY verse",
+                    (book["id"], ch, vs, ve),
+                ).fetchall()
+                if rows:
+                    for tr_key, tr_name in (("synod", "Синодальный перевод"), ("nrt", "Новый русский перевод")):
+                        body = "\n".join(
+                            f"<b>{r['verse']}.</b> {html.escape(r[tr_key] or r['synod'] or '')}" for r in rows
+                        )
+                        ref_title = f"{book['name']} {ch}:{vs}" if vs == ve else f"{book['name']} {ch}:{vs}–{ve}"
+                        uid_hash = hashlib.md5(f"ref:{book['id']}:{ch}:{vs}:{ve}:{tr_key}".encode()).hexdigest()
+                        results.append(
+                            InlineQueryResultArticle(
+                                id=uid_hash,
+                                title=f"📖 {ref_title} ({tr_name})",
+                                description=(rows[0][tr_key] or rows[0]["synod"] or "")[:120],
+                                input_message_content=InputTextMessageContent(
+                                    message_text=f"📖 <b>{html.escape(ref_title)}</b> ({tr_name})\n\n{body[:3800]}"
+                                ),
+                            )
+                        )
+
+        if not results and len(q) >= 2:
+            words = [w.lower() for w in re.split(r"\s+", q) if len(w) >= 2] or [q.lower()]
+            all_rows = conn.execute(
+                """
+                SELECT v.book_id, v.chapter, v.verse, v.synod, v.nrt, b.name
+                FROM verses v JOIN books b ON b.id = v.book_id
+                ORDER BY v.book_id, v.chapter, v.verse
+                """
+            ).fetchall()
+            for r in all_rows:
+                s_low = (r["synod"] or "").lower()
+                n_low = (r["nrt"] or "").lower()
+                if all(w in s_low for w in words) or all(w in n_low for w in words):
+                    txt = (r["synod"] if all(w in s_low for w in words) else r["nrt"]) or ""
+                    ref = f"{r['name']} {r['chapter']}:{r['verse']}"
+                    uid_hash = hashlib.md5(f"srch:{r['book_id']}:{r['chapter']}:{r['verse']}".encode()).hexdigest()
+                    results.append(
+                        InlineQueryResultArticle(
+                            id=uid_hash,
+                            title=f"🔎 {ref}",
+                            description=txt[:120],
+                            input_message_content=InputTextMessageContent(
+                                message_text=f"📖 <b>{html.escape(ref)}</b>\n\n{html.escape(txt)}"
+                            ),
+                        )
+                    )
+                    if len(results) >= 15:
+                        break
+    conn.close()
+    await inline_query.answer(results, cache_time=10, is_personal=True)
+
 
 @router.message(F.text)
 async def handle_text_query(message: Message):
