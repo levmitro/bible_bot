@@ -150,6 +150,10 @@ def get_db():
             streak INTEGER NOT NULL DEFAULT 0,
             last_done_date TEXT DEFAULT ''
         );
+                CREATE TABLE IF NOT EXISTS known_users (
+            user_id INTEGER PRIMARY KEY
+        );
+
     """)
     conn.commit()
     return conn
@@ -1596,14 +1600,71 @@ async def verify_and_sync_full_bible():
     logging.info("Полная сверка всех 66 книг Библии (Синод. + НРП) успешно завершена!")
 
 
+BOT_VERSION = "v2.1"
+
+
+@router.message.outer_middleware()
+async def track_users_middleware(handler, event: Message, data: dict):
+    if event.from_user:
+        conn = get_db()
+        conn.execute("INSERT OR IGNORE INTO known_users (user_id) VALUES (?)", (event.from_user.id,))
+        conn.commit()
+        conn.close()
+    return await handler(event, data)
+
+
+async def notify_update_on_boot(bot: Bot):
+    await asyncio.sleep(3)
+    conn = get_db()
+    sent_ver = conn.execute(
+        "SELECT comment_text FROM comments_multi WHERE source = 'sys' AND book_id = 0 AND chapter = 0 AND verse = 2"
+    ).fetchone()
+    if sent_ver and sent_ver["comment_text"] == BOT_VERSION:
+        conn.close()
+        return
+
+    users = conn.execute("""
+        SELECT DISTINCT user_id FROM (
+            SELECT user_id FROM known_users
+            UNION SELECT user_id FROM bookmarks
+            UNION SELECT user_id FROM user_notes
+            UNION SELECT user_id FROM daily_subs
+            UNION SELECT user_id FROM reading_progress
+        )
+    """).fetchall()
+
+    for u in users:
+        try:
+            await bot.send_message(
+                u["user_id"],
+                "🔄 <b>Бот успешно обновился!</b>\n"
+                "Нижнее меню обновлено автоматически — можно сразу пользоваться новыми функциями.",
+                reply_markup=main_menu_kb(),
+            )
+            await asyncio.sleep(0.05)
+        except Exception:
+            pass
+
+    conn.execute(
+        "INSERT OR REPLACE INTO comments_multi (source, book_id, chapter, verse, comment_text) VALUES ('sys', 0, 0, 2, ?)",
+        (BOT_VERSION,),
+    )
+    conn.commit()
+    conn.close()
+
+
 async def main():
     if not BOT_TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN в переменных окружения")
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    from aiogram.types import BotCommand
+    await bot.set_my_commands([BotCommand(command="start", description="Открыть главное меню")])
+
     dp = Dispatcher()
     dp.include_router(router)
     asyncio.create_task(daily_scheduler_loop(bot))
     asyncio.create_task(verify_and_sync_full_bible())
+    asyncio.create_task(notify_update_on_boot(bot))
     print("Бот запущен!")
     await dp.start_polling(bot)
 
