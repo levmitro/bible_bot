@@ -1448,47 +1448,124 @@ async def handle_text_query(message: Message):
     await message.answer(text, reply_markup=kb)
 
 
-async def ensure_all_psalms():
-    conn = get_db()
-    row = conn.execute("SELECT MAX(chapter) AS max_ch FROM verses WHERE book_id = 19").fetchone()
-    max_ch = row["max_ch"] or 0
-    if max_ch >= 150:
-        conn.execute("UPDATE books SET chapters_count = ? WHERE id = 19", (max_ch,))
-        conn.commit()
-        conn.close()
-        return
-    conn.close()
+RUBRIC_TAIL_RE = re.compile(
+    r"(?:\bзаповедей\s+)?Алкоголь и пьянство\s+Благовестие\s+Благодарность[\s\S]*$",
+    re.IGNORECASE,
+)
 
-    logging.info(f"В базе найдено {max_ch} псалмов. Докачиваю псалмы с {max_ch + 1} по 150...")
+
+def clean_dirty_rubrics_in_db():
+    conn = get_db()
+    rows = conn.execute("SELECT book_id, chapter, verse, synod, nrt FROM verses").fetchall()
+    updated = 0
+    deleted = 0
+    for r in rows:
+        s_raw = r["synod"] or ""
+        n_raw = r["nrt"] or ""
+        s_clean = RUBRIC_TAIL_RE.sub("", s_raw).strip()
+        n_clean = RUBRIC_TAIL_RE.sub("", n_raw).strip()
+
+        if s_clean != s_raw or n_clean != n_raw:
+            if not s_clean and not n_clean:
+                conn.execute(
+                    "DELETE FROM verses WHERE book_id = ? AND chapter = ? AND verse = ?",
+                    (r["book_id"], r["chapter"], r["verse"]),
+                )
+                deleted += 1
+            else:
+                conn.execute(
+                    "UPDATE verses SET synod = ?, nrt = ? WHERE book_id = ? AND chapter = ? AND verse = ?",
+                    (s_clean, n_clean, r["book_id"], r["chapter"], r["verse"]),
+                )
+                updated += 1
+    conn.commit()
+    conn.close()
+    if updated or deleted:
+        logging.info(f"Очистка рубрик: исправлено стихов — {updated}, удалено фантомных — {deleted}")
+
+
+async def verify_and_sync_full_bible():
+    clean_dirty_rubrics_in_db()
+
+    conn = get_db()
+    done_flag = conn.execute(
+        "SELECT 1 FROM comments_multi WHERE source = 'sys' AND book_id = 0 AND chapter = 0 AND verse = 1"
+    ).fetchone()
+    conn.close()
+    if done_flag:
+        return
+
+    logging.info("Запускаю фоновую сверку всех 66 книг Библии (Синодальный + НРП)...")
     async with aiohttp.ClientSession() as session:
-        for ch in range(max_ch + 1, 151):
-            try:
-                syn_url = f"https://bolls.life{ch}/"
-                nrt_url = f"https://bolls.life{ch}/"
-                async with session.get(syn_url, timeout=aiohttp.ClientTimeout(total=15)) as r1, \
-                           session.get(nrt_url, timeout=aiohttp.ClientTimeout(total=15)) as r2:
-                    if r1.status != 200:
-                        continue
-                    syn_data = await r1.json()
-                    nrt_data = await r2.json() if r2.status == 200 else []
-                    nrt_map = {item["verse"]: re.sub(r"<[^>]+>", "", item.get("text", "")).strip() for item in nrt_data}
+        for book_id in range(1, 67):
+            ch = 1
+            while True:
+                syn_url = f"https://bolls.life{book_id}/{ch}/"
+                nrt_url = f"https://bolls.life{book_id}/{ch}/"
+                try:
+                    async with session.get(syn_url, timeout=aiohttp.ClientTimeout(total=15)) as r1:
+                        if r1.status != 200:
+                            break
+                        syn_data = await r1.json()
+                        if not syn_data:
+                            break
+
+                    nrt_map = {}
+                    async with session.get(nrt_url, timeout=aiohttp.ClientTimeout(total=15)) as r2:
+                        if r2.status == 200:
+                            nrt_data = await r2.json()
+                            nrt_map = {
+                                item["verse"]: re.sub(r"<[^>]+>", "", item.get("text", "")).strip()
+                                for item in nrt_data
+                            }
 
                     conn = get_db()
+                    valid_verses = []
                     for item in syn_data:
-                        v_num = item["verse"]
+                        v_num = int(item["verse"])
+                        valid_verses.append(v_num)
                         s_txt = re.sub(r"<[^>]+>", "", item.get("text", "")).strip()
                         n_txt = nrt_map.get(v_num, "")
                         conn.execute(
-                            "INSERT OR REPLACE INTO verses (book_id, chapter, verse, synod, nrt) VALUES (19, ?, ?, ?, ?)",
-                            (ch, v_num, s_txt, n_txt),
+                            """
+                            INSERT INTO verses (book_id, chapter, verse, synod, nrt)
+                            VALUES (?, ?, ?, ?, ?)
+                            ON CONFLICT(book_id, chapter, verse) DO UPDATE SET
+                                synod = excluded.synod,
+                                nrt = CASE WHEN excluded.nrt != '' THEN excluded.nrt ELSE verses.nrt END
+                            """,
+                            (book_id, ch, v_num, s_txt, n_txt),
                         )
-                    conn.execute("UPDATE books SET chapters_count = ? WHERE id = 19", (ch,))
+
+                    # Удаляем лишние «призрачные» стихи (например, 2 Пар 27:10), которых нет в оригинале
+                    placeholders = ",".join("?" for _ in valid_verses)
+                    conn.execute(
+                        f"DELETE FROM verses WHERE book_id = ? AND chapter = ? AND verse NOT IN ({placeholders})",
+                        (book_id, ch, *valid_verses),
+                    )
                     conn.commit()
                     conn.close()
-                await asyncio.sleep(0.2)
-            except Exception as e:
-                logging.warning(f"Ошибка загрузки псалма {ch}: {e}")
-    logging.info("Загрузка всех 150 псалмов завершена!")
+
+                    ch += 1
+                    await asyncio.sleep(0.08)
+                except Exception as e:
+                    logging.warning(f"Сбой сверки кн.{book_id} гл.{ch}: {e}")
+                    await asyncio.sleep(1)
+                    break
+
+            if ch > 1:
+                conn = get_db()
+                conn.execute("UPDATE books SET chapters_count = ? WHERE id = ?", (ch - 1, book_id))
+                conn.commit()
+                conn.close()
+
+    conn = get_db()
+    conn.execute(
+        "INSERT OR REPLACE INTO comments_multi (source, book_id, chapter, verse, comment_text) VALUES ('sys', 0, 0, 1, 'ok')"
+    )
+    conn.commit()
+    conn.close()
+    logging.info("Полная сверка всех 66 книг Библии (Синод. + НРП) успешно завершена!")
 
 
 async def main():
@@ -1498,11 +1575,10 @@ async def main():
     dp = Dispatcher()
     dp.include_router(router)
     asyncio.create_task(daily_scheduler_loop(bot))
-    asyncio.create_task(ensure_all_psalms())
+    asyncio.create_task(verify_and_sync_full_bible())
     print("Бот запущен!")
     await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
     asyncio.run(main())
-
