@@ -242,20 +242,48 @@ async def back_to_testament(callback: CallbackQuery):
 
 
 @router.callback_query(F.data.startswith("book:"))
+@router.callback_query(F.data.startswith("book:"))
 async def list_chapters(callback: CallbackQuery):
-    book_id = int(callback.data.split(":")[1])
+    parts = callback.data.split(":")
+    book_id = int(parts[1])
+    page = int(parts[2]) if len(parts) > 2 else 0
+
     conn = get_db()
     book = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
+    max_row = conn.execute("SELECT MAX(chapter) AS m FROM verses WHERE book_id = ?", (book_id,)).fetchone()
     conn.close()
+
+    total_chapters = max(book["chapters_count"] or 0, (max_row["m"] if max_row and max_row["m"] else 0))
+    per_page = 50
+    total_pages = max(1, (total_chapters - 1) // per_page + 1)
+    page = max(0, min(page, total_pages - 1))
+
+    start_ch = page * per_page + 1
+    end_ch = min(total_chapters, (page + 1) * per_page)
 
     btns = [
         InlineKeyboardButton(text=str(ch), callback_data=f"chap:{book_id}:{ch}")
-        for ch in range(1, book["chapters_count"] + 1)
+        for ch in range(start_ch, end_ch + 1)
     ]
     rows = chunk_buttons(btns, 6)
+
+    if total_pages > 1:
+        page_row = []
+        if page > 0:
+            p_start = (page - 1) * per_page + 1
+            p_end = page * per_page
+            page_row.append(InlineKeyboardButton(text=f"◀️ {p_start}–{p_end}", callback_data=f"book:{book_id}:{page - 1}"))
+        if page < total_pages - 1:
+            n_start = (page + 1) * per_page + 1
+            n_end = min(total_chapters, (page + 2) * per_page)
+            page_row.append(InlineKeyboardButton(text=f"{n_start}–{n_end} ▶️", callback_data=f"book:{book_id}:{page + 1}"))
+        if page_row:
+            rows.append(page_row)
+
     rows.append([InlineKeyboardButton(text="⬅️ К списку книг", callback_data=f"testament:{book['testament']}")])
+    page_info = f" (главы {start_ch}–{end_ch} из {total_chapters})" if total_pages > 1 else ""
     await callback.message.edit_text(
-        f"<b>{book['name']}</b> — выберите главу:",
+        f"<b>{book['name']}</b>{page_info} — выберите главу:",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
     )
 
