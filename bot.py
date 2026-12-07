@@ -1448,6 +1448,49 @@ async def handle_text_query(message: Message):
     await message.answer(text, reply_markup=kb)
 
 
+async def ensure_all_psalms():
+    conn = get_db()
+    row = conn.execute("SELECT MAX(chapter) AS max_ch FROM verses WHERE book_id = 19").fetchone()
+    max_ch = row["max_ch"] or 0
+    if max_ch >= 150:
+        conn.execute("UPDATE books SET chapters_count = ? WHERE id = 19", (max_ch,))
+        conn.commit()
+        conn.close()
+        return
+    conn.close()
+
+    logging.info(f"В базе найдено {max_ch} псалмов. Докачиваю псалмы с {max_ch + 1} по 150...")
+    async with aiohttp.ClientSession() as session:
+        for ch in range(max_ch + 1, 151):
+            try:
+                syn_url = f"https://bolls.life{ch}/"
+                nrt_url = f"https://bolls.life{ch}/"
+                async with session.get(syn_url, timeout=aiohttp.ClientTimeout(total=15)) as r1, \
+                           session.get(nrt_url, timeout=aiohttp.ClientTimeout(total=15)) as r2:
+                    if r1.status != 200:
+                        continue
+                    syn_data = await r1.json()
+                    nrt_data = await r2.json() if r2.status == 200 else []
+                    nrt_map = {item["verse"]: re.sub(r"<[^>]+>", "", item.get("text", "")).strip() for item in nrt_data}
+
+                    conn = get_db()
+                    for item in syn_data:
+                        v_num = item["verse"]
+                        s_txt = re.sub(r"<[^>]+>", "", item.get("text", "")).strip()
+                        n_txt = nrt_map.get(v_num, "")
+                        conn.execute(
+                            "INSERT OR REPLACE INTO verses (book_id, chapter, verse, synod, nrt) VALUES (19, ?, ?, ?, ?)",
+                            (ch, v_num, s_txt, n_txt),
+                        )
+                    conn.execute("UPDATE books SET chapters_count = ? WHERE id = 19", (ch,))
+                    conn.commit()
+                    conn.close()
+                await asyncio.sleep(0.2)
+            except Exception as e:
+                logging.warning(f"Ошибка загрузки псалма {ch}: {e}")
+    logging.info("Загрузка всех 150 псалмов завершена!")
+
+
 async def main():
     if not BOT_TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN в переменных окружения")
@@ -1455,9 +1498,11 @@ async def main():
     dp = Dispatcher()
     dp.include_router(router)
     asyncio.create_task(daily_scheduler_loop(bot))
+    asyncio.create_task(ensure_all_psalms())
     print("Бот запущен!")
     await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
     asyncio.run(main())
+
